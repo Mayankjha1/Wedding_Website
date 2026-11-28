@@ -895,8 +895,8 @@
       events: [
         {
           number: '01 / 3',
-          tag: 'TAARON KI CHAON',
-          title: 'Sangeet Night',
+          tag: 'SANGEET NIGHT',
+          title: 'Taaron ki Chaon',
           dateText: '28 JANUARY 2027',
           time: '6:00 PM',
           venue: 'Regenta Place Verka',
@@ -970,12 +970,16 @@
       'THE SHARMAS|wishing you a lifetime of love, laughter and happily ever after.',
       "AANYA & VIR|so happy for you both - here's to forever!"
     ]);
+    const LEGACY_WISH_AUTHORS = new Set(['MAYANK', 'MAYANK JHA']);
+    const LEGACY_WISHES_CUTOFF = Date.parse('2026-11-28T13:33:34Z');
 
-    function removeDemoWishes(wishes) {
+    function removeLegacyWishes(wishes) {
       return wishes.filter((wish) => {
         const author = String(wish?.author || '').trim().toUpperCase();
         const text = String(wish?.text || '').trim().replace(/\s+/g, ' ').toLowerCase();
-        return !LEGACY_DEMO_WISHES.has(`${author}|${text}`);
+        if (LEGACY_DEMO_WISHES.has(`${author}|${text}`)) return false;
+        const createdAt = Number(wish?.createdAt || 0);
+        return !LEGACY_WISH_AUTHORS.has(author) || createdAt > LEGACY_WISHES_CUTOFF;
       });
     }
 
@@ -990,6 +994,12 @@
     }
 
     let WEDDING_CONFIG = loadCustomConfig();
+    if (Array.isArray(WEDDING_CONFIG.events) && WEDDING_CONFIG.events[0]) {
+      Object.assign(WEDDING_CONFIG.events[0], {
+        tag: 'SANGEET NIGHT',
+        title: 'Taaron ki Chaon'
+      });
+    }
 
     const APP_STATE = {
       isSoundPlaying: false,
@@ -2139,7 +2149,7 @@
 
     function loadWishes() {
       if (Array.isArray(window.__CLOUD_WISHES) && window.__CLOUD_WISHES.length > 0) {
-        const wishes = removeDemoWishes(window.__CLOUD_WISHES);
+        const wishes = removeLegacyWishes(window.__CLOUD_WISHES);
         if (wishes.length !== window.__CLOUD_WISHES.length) {
           window.__CLOUD_WISHES = wishes;
           try {
@@ -2153,7 +2163,7 @@
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
-            const wishes = removeDemoWishes(parsed);
+            const wishes = removeLegacyWishes(parsed);
             if (wishes.length !== parsed.length) {
               localStorage.setItem(STORAGE_KEYS.WISHES, JSON.stringify(wishes));
             }
@@ -2406,7 +2416,7 @@
               }
             });
             cloudItems.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-            const combined = removeDemoWishes([...DEFAULT_WISHES, ...cloudItems]);
+            const combined = removeLegacyWishes([...DEFAULT_WISHES, ...cloudItems]);
             window.__CLOUD_WISHES = combined;
             try {
               localStorage.setItem(STORAGE_KEYS.WISHES, JSON.stringify(combined));
