@@ -124,7 +124,27 @@ function saveLiveWish(wish) {
 
 function getLiveWishes() {
   const spreadsheet = SpreadsheetApp.openById(SPREADSHEET_ID);
-  const sheet = spreadsheet.getSheetByName(LIVE_WISHES_SHEET_NAME);
+  const liveWishes = readLiveWishes(spreadsheet.getSheetByName(LIVE_WISHES_SHEET_NAME));
+  const rsvpWishes = readRSVPBlessings(spreadsheet.getSheetByName(RSVP_SHEET_NAME));
+  const rsvpKeys = new Map();
+
+  rsvpWishes.forEach((wish) => {
+    const key = `${wish.author.toUpperCase()}|${wish.text}`;
+    if (!rsvpKeys.has(key)) rsvpKeys.set(key, []);
+    rsvpKeys.get(key).push(wish.createdAt);
+  });
+
+  const uniqueLiveWishes = liveWishes.filter((wish) => {
+    const key = `${wish.author.toUpperCase()}|${wish.text}`;
+    return !(rsvpKeys.get(key) || []).some((createdAt) =>
+      Math.abs(createdAt - wish.createdAt) <= 60000
+    );
+  });
+
+  return [...uniqueLiveWishes, ...rsvpWishes].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+function readLiveWishes(sheet) {
   if (!sheet || sheet.getLastRow() < 2) return [];
 
   const lastRow = sheet.getLastRow();
@@ -134,12 +154,55 @@ function getLiveWishes() {
     .getValues()
     .map(([id, createdAt, author, text]) => ({
       id: String(id || ''),
-      createdAt: createdAt instanceof Date ? createdAt.getTime() : Number(createdAt) || 0,
-      author: String(author || ''),
-      text: String(text || '')
+      createdAt: timestampToMillis(createdAt),
+      author: String(author || '').trim(),
+      text: String(text || '').trim()
     }))
-    .filter((wish) => wish.id && wish.author && wish.text)
-    .sort((a, b) => a.createdAt - b.createdAt);
+    .filter((wish) => wish.id && wish.author && wish.text && wish.createdAt);
+}
+
+function readRSVPBlessings(sheet) {
+  if (!sheet || sheet.getLastRow() < 2) return [];
+
+  const lastRow = sheet.getLastRow();
+  const lastColumn = sheet.getLastColumn();
+  const headers = sheet.getRange(1, 1, 1, lastColumn).getValues()[0]
+    .map((value) => String(value || '').trim());
+  const nameColumn = headers.indexOf('Guest Name');
+  const blessingColumn = headers.indexOf('Blessing');
+  if (nameColumn < 0 || blessingColumn < 0) return [];
+
+  const submittedAtColumn = headers.indexOf('Submitted At (UTC)');
+  const savedAtColumn = headers.indexOf('Saved At (UTC)');
+  const firstRow = Math.max(2, lastRow - 499);
+  return sheet
+    .getRange(firstRow, 1, lastRow - firstRow + 1, lastColumn)
+    .getValues()
+    .map((row, index) => {
+      const author = String(row[nameColumn] || '').trim();
+      const text = String(row[blessingColumn] || '').trim();
+      const submittedAt = submittedAtColumn >= 0
+        ? timestampToMillis(row[submittedAtColumn])
+        : 0;
+      const createdAt = submittedAt || (
+        savedAtColumn >= 0 ? timestampToMillis(row[savedAtColumn]) : 0
+      );
+      return {
+        id: `rsvp-${firstRow + index}`,
+        createdAt,
+        author,
+        text
+      };
+    })
+    .filter((wish) => wish.author && wish.text && wish.createdAt);
+}
+
+function timestampToMillis(value) {
+  if (value instanceof Date) return value.getTime();
+  const numeric = Number(value);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric;
+  const parsed = Date.parse(String(value || ''));
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 function getOrCreateSheet(sheetName, headers) {
