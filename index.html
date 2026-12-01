@@ -878,8 +878,10 @@
 
     const RSVP_RECEIVER_EMAIL = 'nkitwani6@gmail.com';
     const RSVP_SHEETS_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbzbMvzyKNlkDIGEKwhqIVQ8CAmOBcodarN92as3tKLiiOpW_1eRaR0XIrbt04s-pNGM/exec';
+    const LIVE_WISHES_REFRESH_INTERVAL = 10000;
+    const LIVE_WISHES_BACKEND_UPDATE_ERROR = 'The active Apps Script deployment needs updating to support live wishes.';
     const WEB3FORMS_ACCESS_KEY = '';
-    window.__CLOUD_WISHES = null;
+    window.__SHARED_WISHES = null;
 
     const DEFAULT_WEDDING_CONFIG = {
       brideName: 'Nikita',
@@ -972,6 +974,7 @@
     ]);
     const LEGACY_WISH_AUTHORS = new Set(['MAYANK', 'MAYANK JHA']);
     const LEGACY_WISHES_CUTOFF = Date.parse('2026-11-28T13:33:34Z');
+    const LIVE_WISHES_RESET_CUTOFF = Date.parse('2026-12-01T09:39:22.511Z');
 
     function removeLegacyWishes(wishes) {
       return wishes.filter((wish) => {
@@ -979,6 +982,7 @@
         const text = String(wish?.text || '').trim().replace(/\s+/g, ' ').toLowerCase();
         if (LEGACY_DEMO_WISHES.has(`${author}|${text}`)) return false;
         const createdAt = Number(wish?.createdAt || 0);
+        if (!Number.isFinite(createdAt) || createdAt <= LIVE_WISHES_RESET_CUTOFF) return false;
         return !LEGACY_WISH_AUTHORS.has(author) || createdAt > LEGACY_WISHES_CUTOFF;
       });
     }
@@ -1030,7 +1034,7 @@
         const response = await fetch(RSVP_SHEETS_WEB_APP_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-          body: JSON.stringify(rsvpRecord)
+          body: JSON.stringify({ ...rsvpRecord, type: 'rsvp' })
         });
         const result = await response.json();
         if (!response.ok || !result.success) {
@@ -1967,7 +1971,7 @@
           }
 
           if (note) {
-            addWishToWall(name.toUpperCase(), note);
+            void addWishToWall(name.toUpperCase(), note);
           }
 
           const emailSubject = `${name} submitted a Wedding RSVP (${responseLabel}) — ${submittedAtIST}`;
@@ -1998,7 +2002,7 @@
                 'Thank you for your heartfelt message and blessings. Even though we will miss celebrating with you in person, your love and warm wishes mean the world to us as we begin our forever!';
             }
             if (subnoteEl) {
-              subnoteEl.textContent = 'Your blessing has been added to our Live Wishes wall and shared with the couple.';
+              subnoteEl.textContent = 'Thank you for sharing your blessing with us.';
             }
           } else if (APP_STATE.rsvpChoice === 'maybe') {
             if (titleEl) titleEl.textContent = `Thank You for Your RSVP, ${name}!`;
@@ -2148,10 +2152,10 @@
     };
 
     function loadWishes() {
-      if (Array.isArray(window.__CLOUD_WISHES) && window.__CLOUD_WISHES.length > 0) {
-        const wishes = removeLegacyWishes(window.__CLOUD_WISHES);
-        if (wishes.length !== window.__CLOUD_WISHES.length) {
-          window.__CLOUD_WISHES = wishes;
+      if (Array.isArray(window.__SHARED_WISHES) && window.__SHARED_WISHES.length > 0) {
+        const wishes = removeLegacyWishes(window.__SHARED_WISHES);
+        if (wishes.length !== window.__SHARED_WISHES.length) {
+          window.__SHARED_WISHES = wishes;
           try {
             localStorage.setItem(STORAGE_KEYS.WISHES, JSON.stringify(wishes));
           } catch (e) {}
@@ -2174,6 +2178,112 @@
         return DEFAULT_WISHES.slice();
       } catch (e) {
         return DEFAULT_WISHES.slice();
+      }
+    }
+
+    function getWishId(wish) {
+      if (wish.id) return String(wish.id);
+      const source = `${wish.author || ''}|${wish.text || ''}|${wish.createdAt || 0}`;
+      let hash = 2166136261;
+      for (let i = 0; i < source.length; i += 1) {
+        hash = Math.imul(hash ^ source.charCodeAt(i), 16777619);
+      }
+      return `legacy-${(hash >>> 0).toString(36)}`;
+    }
+
+    function createWishId() {
+      return window.crypto && typeof window.crypto.randomUUID === 'function'
+        ? window.crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+
+    function mergeWishLists(...wishLists) {
+      const uniqueWishes = new Map();
+      wishLists.flat().forEach((wish) => {
+        if (!wish || typeof wish !== 'object') return;
+        const normalized = { ...wish, id: getWishId(wish) };
+        uniqueWishes.set(normalized.id, normalized);
+      });
+      return [...uniqueWishes.values()]
+        .sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
+    }
+
+    async function fetchLiveWishesFromSheet() {
+      const response = await fetch(
+        `${RSVP_SHEETS_WEB_APP_URL}?action=wishes&_=${Date.now()}`,
+        { cache: 'no-store' }
+      );
+      const result = await response.json();
+      if (result && result.message === 'RSVP sheet endpoint is ready.' && !Array.isArray(result.wishes)) {
+        throw new Error(LIVE_WISHES_BACKEND_UPDATE_ERROR);
+      }
+      if (!response.ok || !result || !result.success || !Array.isArray(result.wishes)) {
+        throw new Error((result && result.error) || `Invalid live-wishes response (HTTP ${response.status}).`);
+      }
+      return mergeWishLists(removeLegacyWishes(result.wishes));
+    }
+
+    async function saveWishToGoogleSheet(wish) {
+      const response = await fetch(RSVP_SHEETS_WEB_APP_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+        body: JSON.stringify({ ...wish, type: 'wish' })
+      });
+      const result = await response.json();
+      if (!response.ok || !result || !result.success) {
+        if (result && result.error === 'Invalid RSVP name or response.') {
+          throw new Error(LIVE_WISHES_BACKEND_UPDATE_ERROR);
+        }
+        throw new Error((result && result.error) || `Live-wishes save failed (HTTP ${response.status}).`);
+      }
+    }
+
+    let isSyncingLiveWishes = false;
+    async function syncLiveWishesFromGoogleSheet() {
+      if (isSyncingLiveWishes) return;
+      isSyncingLiveWishes = true;
+
+      try {
+        const previousWishIds = new Set(
+          (Array.isArray(window.__SHARED_WISHES) ? window.__SHARED_WISHES : [])
+            .map(getWishId)
+        );
+        const localWishes = mergeWishLists(removeLegacyWishes(loadWishes()));
+        window.__SHARED_WISHES = localWishes;
+        let sharedWishes = await fetchLiveWishesFromSheet();
+        const sharedIds = new Set(sharedWishes.map((wish) => wish.id));
+        const pendingWishes = localWishes.filter((wish) => !sharedIds.has(wish.id));
+
+        for (const wish of pendingWishes) {
+          await saveWishToGoogleSheet(wish);
+          sharedIds.add(wish.id);
+        }
+
+        const latestLocalWishes = mergeWishLists(
+          removeLegacyWishes(window.__SHARED_WISHES || [])
+        );
+        const newDuringSync = latestLocalWishes.filter((wish) => !sharedIds.has(wish.id));
+        for (const wish of newDuringSync) {
+          await saveWishToGoogleSheet(wish);
+          sharedIds.add(wish.id);
+        }
+
+        if (pendingWishes.length || newDuringSync.length) {
+          sharedWishes = await fetchLiveWishesFromSheet();
+        }
+
+        const combinedWishes = mergeWishLists(sharedWishes, latestLocalWishes);
+        window.__SHARED_WISHES = combinedWishes;
+        try {
+          localStorage.setItem(STORAGE_KEYS.WISHES, JSON.stringify(combinedWishes));
+        } catch (error) {
+          console.warn('Unable to cache shared live messages:', error);
+        }
+        renderWishes(combinedWishes.some((wish) => !previousWishIds.has(wish.id)));
+      } catch (error) {
+        console.error('Live-wishes sync failed:', error);
+      } finally {
+        isSyncingLiveWishes = false;
       }
     }
 
@@ -2202,33 +2312,46 @@
     function addWishToWall(author, text) {
       const cleanAuthor = String(author || 'WELL WISHER').trim().toUpperCase();
       const cleanText = String(text || '').trim();
-      if (!cleanText) return;
+      if (!cleanText) return false;
 
       const newWish = {
+        id: createWishId(),
         author: cleanAuthor,
         text: cleanText,
         createdAt: Date.now()
       };
 
-      const list = loadWishes().slice();
-      list.push(newWish);
+      const list = mergeWishLists(loadWishes(), [newWish]);
+      window.__SHARED_WISHES = list;
+      let locallySaved = false;
       try {
         localStorage.setItem(STORAGE_KEYS.WISHES, JSON.stringify(list));
-      } catch (e) {}
-
-      if (Array.isArray(window.__CLOUD_WISHES)) {
-        window.__CLOUD_WISHES.push(newWish);
+        locallySaved = true;
+      } catch (error) {
+        console.error('Unable to save live wish on this device:', error);
       }
 
       renderWishes(true);
 
-      if (typeof window.__saveCloudWish === 'function') {
-        window.__saveCloudWish(newWish);
-      }
+      void saveWishToGoogleSheet(newWish)
+        .then(() => {
+          void syncLiveWishesFromGoogleSheet();
+        })
+        .catch((error) => {
+          console.error('Unable to publish live wish:', error);
+        });
+      return locallySaved;
     }
 
     function initWishes() {
-      renderWishes();
+      renderWishes(true);
+      void syncLiveWishesFromGoogleSheet();
+      window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void syncLiveWishesFromGoogleSheet();
+        }
+      }, LIVE_WISHES_REFRESH_INTERVAL);
+
       const form = document.getElementById('wish-form');
       if (!form) return;
       form.addEventListener('submit', (e) => {
@@ -2242,11 +2365,14 @@
           return;
         }
         const finalAuthor = (rawAuthor || 'Loved One').toUpperCase();
-        addWishToWall(finalAuthor, rawText);
-
-        if (authorEl) authorEl.value = '';
-        if (textEl) textEl.value = '';
-        showToast('Your blessing is permanently saved!');
+        const locallySaved = addWishToWall(finalAuthor, rawText);
+        if (locallySaved) {
+          if (authorEl) authorEl.value = '';
+          if (textEl) textEl.value = '';
+        }
+        showToast(locallySaved
+          ? 'Thank you for your blessing!'
+          : 'Your blessing could not be saved. Please try again.');
       });
     }
 
@@ -2347,11 +2473,11 @@
     }
   </script>
 
-  <!-- Permanent Cloud Storage Sync for Live Wishes & RSVPs -->
+  <!-- Optional Firebase backup for RSVPs -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, collection, addDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFirestore, collection, addDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     async function initPermanentCloudStorage() {
       try {
@@ -2372,22 +2498,7 @@
         const user = auth.currentUser;
         if (!user) return;
 
-        const wishesCol = collection(db, 'artifacts', appId, 'public', 'data', 'wedding_wishes');
         const rsvpsCol = collection(db, 'artifacts', appId, 'public', 'data', 'wedding_rsvps');
-
-        window.__saveCloudWish = async (wishObj) => {
-          if (!auth.currentUser) return;
-          try {
-            await addDoc(wishesCol, {
-              author: wishObj.author,
-              text: wishObj.text,
-              createdAt: wishObj.createdAt || Date.now(),
-              uid: auth.currentUser.uid
-            });
-          } catch (err) {
-            console.warn('Cloud wish save warning:', err);
-          }
-        };
 
         window.__saveCloudRSVP = async (rsvpObj) => {
           if (!auth.currentUser) return;
@@ -2400,37 +2511,8 @@
             console.warn('Cloud RSVP save warning:', err);
           }
         };
-
-        onSnapshot(
-          wishesCol,
-          (snapshot) => {
-            const cloudItems = [];
-            snapshot.forEach((docSnap) => {
-              const d = docSnap.data();
-              if (d && d.text) {
-                cloudItems.push({
-                  author: d.author || 'LOVED ONE',
-                  text: d.text,
-                  createdAt: d.createdAt || 0
-                });
-              }
-            });
-            cloudItems.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-            const combined = removeLegacyWishes([...DEFAULT_WISHES, ...cloudItems]);
-            window.__CLOUD_WISHES = combined;
-            try {
-              localStorage.setItem(STORAGE_KEYS.WISHES, JSON.stringify(combined));
-            } catch (e) {}
-            if (typeof renderWishes === 'function') {
-              renderWishes(true);
-            }
-          },
-          (err) => {
-            console.warn('Live wishes listener fallback to localStorage:', err);
-          }
-        );
-      } catch (e) {
-        // Fallback silently to localStorage when hosted statically without cloud config
+      } catch (error) {
+        console.warn('Optional Firebase RSVP backup unavailable:', error);
       }
     }
  
